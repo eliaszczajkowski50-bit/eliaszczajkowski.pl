@@ -44,3 +44,7 @@ a:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible{
   html{scroll-behavior:auto}
   .btn,.card{transition:none!important;transform:none!important}
 }
+
+/* Keep the expanded navigation legible on medium and small screens. */
+.main-nav{gap:16px;flex-wrap:wrap}.main-nav a[aria-current="page"]{color:var(--blue)}
+@media (min-width:941px) and (max-width:1120px){.main-nav{gap:12px;font-size:13px}.nav{gap:12px}.brand{white-space:nowrap}}
