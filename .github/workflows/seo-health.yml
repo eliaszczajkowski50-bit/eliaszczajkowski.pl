@@ -1,0 +1,110 @@
+name: SEO health check
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**.html'
+      - 'sitemap.xml'
+      - 'robots.txt'
+      - 'assets/**'
+      - '.github/workflows/seo-health.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: seo-health-main
+  cancel-in-progress: true
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Checkout expected revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate published sitemap, canonical URLs and HTTPS
+        shell: bash
+        run: |
+          node --check assets/site.js
+          python3 - <<'PY'
+          from urllib.request import urlopen, Request
+          from urllib.parse import urlparse
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          import time
+          base = 'https://eliaszczajkowski.pl/'
+          def fetch(url):
+              req = Request(url, headers={'User-Agent':'SEO-health-check/1.0','Cache-Control':'no-cache'})
+              with urlopen(req, timeout=15) as res:
+                  return res.status, res.geturl(), res.read()
+          expected = Path('sitemap.xml').read_bytes().strip()
+          expected_js = Path('assets/site.js').read_bytes().strip()
+          for attempt in range(12):
+              try:
+                  if fetch(base+'sitemap.xml')[2].strip() == expected and fetch(base+'assets/site.js')[2].strip() == expected_js:
+                      break
+              except Exception as exc:
+                  print('Waiting for public deploy:', exc)
+              if attempt == 11:
+                  raise SystemExit('Published files do not yet match expected revision')
+              time.sleep(10)
+          status, final, _ = fetch('http://eliaszczajkowski.pl/')
+          print('HTTP final response:', status, final)
+          if urlparse(final).scheme != 'https':
+              print('::warning::HTTP does not redirect to HTTPS at server level')
+          robots = fetch(base+'robots.txt')[2].decode()
+          assert 'Sitemap: '+base+'sitemap.xml' in robots, 'Missing sitemap directive'
+          ns = {'s':'http://www.sitemaps.org/schemas/sitemap/0.9'}
+          urls = [x.text for x in ET.fromstring(expected).findall('s:url/s:loc', ns)]
+          assert len(urls) == len(set(urls)), 'Duplicate URL'
+          class Page(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.canon = []
+                  self.h1 = 0
+                  self.noindex = False
+                  self.title = False
+                  self.description = False
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == 'link' and a.get('rel') == 'canonical':
+                      self.canon.append(a.get('href'))
+                  if tag == 'h1':
+                      self.h1 += 1
+                  if tag == 'title':
+                      self.title = True
+                  if tag == 'meta' and a.get('name') == 'description':
+                      self.description = bool(a.get('content'))
+                  if tag == 'meta' and a.get('name') == 'robots':
+                      self.noindex = 'noindex' in a.get('content','').lower()
+          for url in urls:
+              status, final, data = fetch(url)
+              p = Page()
+              p.feed(data.decode('utf-8'))
+              assert status == 200 and final == url, (url,status,final)
+              assert p.canon == [url] and p.h1 == 1 and not p.noindex and p.title and p.description, (url,p.canon,p.h1,p.noindex)
+              print('OK', url, len(data), 'bytes')
+          print('Verified sitemap URLs:', len(urls))
+          PY
+      - name: Lighthouse lab measurements
+        shell: bash
+        run: |
+          command -v google-chrome
+          node --version
+          for variant in home-mobile home-desktop valuation-mobile; do
+            url="https://eliaszczajkowski.pl/"
+            extra=()
+            if [ "$variant" = home-desktop ]; then extra+=(--preset=desktop); fi
+            if [ "$variant" = valuation-mobile ]; then url="https://eliaszczajkowski.pl/wycena-firmy.html"; fi
+            npx --yes lighthouse@13.7.0 "$url" --only-categories=performance,accessibility,best-practices,seo --output=json --output-path="/tmp/$variant.json" --chrome-flags="--headless --no-sandbox --disable-dev-shm-usage" --quiet "${extra[@]}"
+            python3 - "$variant" <<'PY'
+          import json,sys
+          v=sys.argv[1]
+          with open('/tmp/'+v+'.json') as f: r=json.load(f)
+          if r.get('runtimeError'): raise SystemExit(r['runtimeError'])
+          out={'test':v,'url':r.get('finalDisplayedUrl'),'scores':{k:round(x['score']*100) if x.get('score') is not None else None for k,x in r['categories'].items()},'metrics':{k:r['audits'][k].get('numericValue') for k in ['largest-contentful-paint','first-contentful-paint','total-blocking-time','cumulative-layout-shift','speed-index']}}
+          print('SEO_LAB_RESULT '+json.dumps(out,ensure_ascii=False))
+          PY
+          done
